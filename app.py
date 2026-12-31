@@ -215,8 +215,7 @@ def _standalone_q_value(data_map: dict, end: str) -> float:
 def _format_period_label(end: str, form_type: str, rev_entry: dict | None, fy_end_month: int | None = None) -> str:
     """
     Compute the TRUE fiscal year and quarter directly from the period's own `end` date
-    (NOT from SEC's `fy` field, which reflects the *filing* year and causes comparative
-    prior-year numbers inside a 2026 10-K/10-Q to all be mislabeled as FY2026 / FY2027).
+    (NOT from SEC's `fy` field, which reflects the *filing* year).
     """
     year = int(end[:4])
     month = int(end[5:7])
@@ -225,8 +224,6 @@ def _format_period_label(end: str, form_type: str, rev_entry: dict | None, fy_en
     if fy_end_month is None:
         fy_end_month = 12
 
-    # If the company's fiscal year ends in Jan–May (e.g. NVDA ends in Jan),
-    # then a period ending after fy_end_month belongs to fiscal year (year + 1).
     if fy_end_month == 12:
         calc_fy = year
     else:
@@ -235,7 +232,6 @@ def _format_period_label(end: str, form_type: str, rev_entry: dict | None, fy_en
     if form_type == "10-K":
         return f"FY{calc_fy} ({ym})"
 
-    # Quarter number (1..4) relative to fiscal year end month
     months_since_fy_end = (month - fy_end_month - 1) % 12 + 1
     calc_q = (months_since_fy_end - 1) // 3 + 1
     return f"FY{calc_fy} Q{calc_q} ({ym})"
@@ -337,7 +333,6 @@ def get_all_periods(facts: dict) -> dict[str, dict]:
         for k, tags in TAG_MAP.items()
     }
 
-    # Infer company's fiscal year-end month from its most recent 10-K period end
     k_ends = sorted(ext_k["revenue"].keys(), reverse=True)
     fy_end_month = int(k_ends[0][5:7]) if k_ends else 12
 
@@ -445,6 +440,238 @@ def build_comparison_table(cols: list[tuple[str, str, dict]]) -> dict[str, pd.Da
     }
 
 
+def render_side_by_side(cols):
+    st.subheader("Official SEC Filing Links")
+    link_cols = st.columns(len(cols))
+    for i, (t, cik, s) in enumerate(cols):
+        with link_cols[i]:
+            st.markdown(f"**{t}** · `{s['period']}` · [SEC Filing]({sec_link(cik, s['accn'])})")
+
+    tables = build_comparison_table(cols)
+    for title, df in tables.items():
+        if title == "Cash Flow":
+            st.markdown(
+                "### Cash Flow "
+                "<span style='font-size:0.55em; font-weight:normal; color:#9aa0a6;'>"
+                "(Q columns show standalone 3-month quarter cash flow, not YTD cumulative)"
+                "</span>",
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(f"### {title}")
+        st.dataframe(df, use_container_width=True, height=(len(df) + 1) * 35 + 3)
+
+
+def render_review_points(review_target):
+    if not review_target:
+        st.info("No annual 10-K filings found for Review Points.")
+        return
+    t, cik, comp_name, ann = review_target
+    st.subheader(f"Review Points — {t} ({comp_name})")
+
+    def badge(val, pass_th, exc_th=None):
+        if exc_th is not None and val >= exc_th:
+            return "🟢 Excellent"
+        if val >= pass_th:
+            return "🟢 Pass"
+        return "🟡 Watch"
+
+    # 1. Current Ratio
+    st.markdown("#### 1. Current Ratio (流動性比率 = Current Assets / Current Liabilities)")
+    st.caption("Recommended: **≥ 1.2** (check Quick Ratio if inventory is large).")
+    st.dataframe(
+        pd.DataFrame([
+            {
+                "Source": s["end"][:7],
+                "Current Assets": fmt_m(s["current_assets"]),
+                "Current Liabilities": fmt_m(s["current_liabilities"]),
+                "Ratio": f"{s['current_ratio']:.2f}",
+                "Check": badge(s["current_ratio"], 1.2),
+            }
+            for s in ann
+        ]),
+        hide_index=True,
+        use_container_width=True,
+    )
+
+    # 2. Retained Earnings / Total Equity
+    st.markdown("#### 2. Retained Earnings / Total Equity")
+    st.caption("Higher = stronger self-funding power. Best compared against sector peers.")
+    st.dataframe(
+        pd.DataFrame([
+            {
+                "Source": s["end"][:7],
+                "Retained Earnings": fmt_m(s["retained_earnings"]),
+                "Total Equity": fmt_m(s["total_equity"]),
+                "Ratio": f"{s['re_to_eq']:.1f}%",
+            }
+            for s in ann
+        ]),
+        hide_index=True,
+        use_container_width=True,
+    )
+
+    # 3. Equity Ratio
+    st.markdown("#### 3. Equity Ratio (自己資本率 = Total Equity / Total Assets)")
+    st.caption("Recommended: **≥ 10% Pass**, **≥ 20% Excellent**.")
+    st.dataframe(
+        pd.DataFrame([
+            {
+                "Source": s["end"][:7],
+                "Total Equity": fmt_m(s["total_equity"]),
+                "Total Assets": fmt_m(s["total_assets"]),
+                "Ratio": f"{s['equity_ratio']:.1f}%",
+                "Check": badge(s["equity_ratio"], 10.0, 20.0),
+            }
+            for s in ann
+        ]),
+        hide_index=True,
+        use_container_width=True,
+    )
+
+    # 4. Operating Cashflow Margin
+    st.markdown("#### 4. Operating Cashflow Margin (Op CF / Total Revenue)")
+    st.dataframe(
+        pd.DataFrame([
+            {
+                "Source": s["end"][:7],
+                "Op Cashflow": fmt_m(s["ocf"]),
+                "Net Income": fmt_m(s["net_income"]),
+                "Op CF - Net Income": fmt_m(s["ocf"] - s["net_income"]),
+                "Revenue": fmt_m(s["revenue"]),
+                "Ratio": f"{s['ocf_margin']:.2f}%",
+            }
+            for s in ann
+        ]),
+        hide_index=True,
+        use_container_width=True,
+    )
+
+    # 5. Share Buybacks & Dividends
+    st.markdown("#### 5. Share Buybacks & Dividends (自社株買い / 配当)")
+    st.dataframe(
+        pd.DataFrame([
+            {
+                "Source": s["end"][:7],
+                "Common Stock Repurchased": fmt_m(s["buybacks"]),
+                "Dividends Paid": fmt_m(s["dividends"]),
+                "Net Income": fmt_m(s["net_income"]),
+                "Div Payout Ratio": f"{s['payout_ratio']:.2f}%" if s["payout_ratio"] is not None else "n/a",
+            }
+            for s in ann
+        ]),
+        hide_index=True,
+        use_container_width=True,
+    )
+
+    # 6. MB-10 Gross Profit Margin
+    st.markdown("#### 6. MB-10: Gross Profit Margin ((Revenue - COGS) / Revenue)")
+    st.caption("High margin suggests pricing power. Watch R&D and SG&A burden.")
+    st.dataframe(
+        pd.DataFrame([
+            {
+                "Source": s["end"][:7],
+                "Revenue": fmt_m(s["revenue"]),
+                "COGS": fmt_m(s["cogs"]),
+                "Ratio": f"{s['gross_margin']:.1f}%",
+                "R&D": fmt_m(s["rd"]),
+                "SG&A": fmt_m(s["sga"]),
+            }
+            for s in ann
+        ]),
+        hide_index=True,
+        use_container_width=True,
+    )
+
+    # 7. MB-13 R&D / Operating Income
+    st.markdown("#### 7. MB-13: R&D Expense / Operating Income")
+    st.caption("High R&D signals fierce competition / obsolescence risk. Some companies fold R&D into COGS.")
+    st.dataframe(
+        pd.DataFrame([
+            {
+                "Source": s["end"][:7],
+                "R&D Expense": fmt_m(s["rd"]),
+                "Operating Income": fmt_m(s["operating_income"]),
+                "Ratio": f"{s['rd_to_opinc']:.1f}%",
+                "Inventory": fmt_m(s["inventory"]),
+            }
+            for s in ann
+        ]),
+        hide_index=True,
+        use_container_width=True,
+    )
+
+    # 8. Quick Ratio
+    st.markdown("#### 8. Quick Ratio ((Cash + Accounts Receivable) / Current Liabilities)")
+    st.caption("Measures instant debt-paying ability without selling inventory. Recommended: **≥ 1.0**.")
+    st.dataframe(
+        pd.DataFrame([
+            {
+                "Source": s["end"][:7],
+                "Cash + AR": fmt_m(s["cash"] + s["ar"]),
+                "Current Liabilities": fmt_m(s["current_liabilities"]),
+                "Ratio": f"{s['quick_ratio']:.2f}",
+                "Check": badge(s["quick_ratio"], 1.0),
+            }
+            for s in ann
+        ]),
+        hide_index=True,
+        use_container_width=True,
+    )
+
+    # 9. Times Interest Earned (Interest Coverage)
+    st.markdown("#### 9. Times Interest Earned (Operating Income / Interest Expense)")
+    st.caption("Measures how safely earnings cover interest payments. Recommended: **≥ 5x Pass**, **≥ 10x Excellent**.")
+    st.dataframe(
+        pd.DataFrame([
+            {
+                "Source": s["end"][:7],
+                "Operating Income": fmt_m(s["operating_income"]),
+                "Interest Expense": fmt_m(abs(s["interest_expense"])),
+                "Coverage": f"{s['tie']:.1f} x" if s["tie"] is not None else "No Interest / N/A",
+                "Check": badge(s["tie"], 5.0, 10.0) if s["tie"] is not None else "🟢 Debt-Free / Low Int",
+            }
+            for s in ann
+        ]),
+        hide_index=True,
+        use_container_width=True,
+    )
+
+    # 10. Liabilities-to-Equity Ratio
+    st.markdown("#### 10. Liabilities-to-Equity Ratio (Total Liabilities / Stockholders' Equity)")
+    st.caption("Lower means less reliance on debt. Compare against sector peers.")
+    st.dataframe(
+        pd.DataFrame([
+            {
+                "Source": s["end"][:7],
+                "Total Liabilities": fmt_m(s["total_liabilities"] if s["total_liabilities"] else (s["total_assets"] - s["total_equity"])),
+                "Total Equity": fmt_m(s["total_equity"]),
+                "Ratio": f"{s['liab_to_eq']:.2f} x",
+            }
+            for s in ann
+        ]),
+        hide_index=True,
+        use_container_width=True,
+    )
+
+    # 11. Return on Assets (ROA)
+    st.markdown("#### 11. Return on Assets (ROA = Net Income / Total Assets)")
+    st.caption("Measures profit generated from all assets without leverage distortion.")
+    st.dataframe(
+        pd.DataFrame([
+            {
+                "Source": s["end"][:7],
+                "Net Income": fmt_m(s["net_income"]),
+                "Total Assets": fmt_m(s["total_assets"]),
+                "ROA": f"{s['roa']:.1f}%",
+            }
+            for s in ann
+        ]),
+        hide_index=True,
+        use_container_width=True,
+    )
+
+
 # --- UI Layout ---
 st.title("📊 US Stock Fundamental Research")
 st.caption("Powered by official SEC EDGAR XBRL filings (free `data.sec.gov` API, cached 24h).")
@@ -461,9 +688,6 @@ except Exception as e:
     st.error(f"Could not load SEC ticker list: {e}")
     st.stop()
 
-cols = []
-review_target = None
-
 if mode == "Single Company (Select up to 5 Periods)":
     ticker = st.text_input("Enter US Ticker Symbol", value="NVDA").strip().upper()
     if ticker not in ticker_map:
@@ -477,27 +701,38 @@ if mode == "Single Company (Select up to 5 Periods)":
     labels = list(all_periods.keys())
     fy_labels = [l for l in labels if all_periods[l]["form"] == "10-K"]
     q_labels = [l for l in labels if all_periods[l]["form"] == "10-Q"]
-
-    options_with_none = ["None"] + labels
-    defaults = list(reversed(fy_labels[:3])) + list(reversed(q_labels[:2]))
-    defaults = (defaults + [l for l in labels if l not in defaults])[:5]
-
-    st.markdown("**Date & Type** — Choose any 10-K (`FY`) or 10-Q (`Q`) filing, or select `None` to hide a column:")
-    sel_cols = st.columns(5)
-    for i in range(5):
-        with sel_cols[i]:
-            default_label = defaults[i] if i < len(defaults) else "None"
-            default_idx = options_with_none.index(default_label) if default_label in options_with_none else 0
-            chosen = st.selectbox(
-                f"Col {i + 1}",
-                options=options_with_none,
-                index=default_idx,
-                key=f"single_col_{ticker}_{i}",
-            )
-            if chosen != "None":
-                cols.append((ticker, cik, all_periods[chosen]))
-
     review_target = (ticker, cik, comp_name, [all_periods[l] for l in fy_labels[:3]])
+
+    tab1, tab2 = st.tabs(["Side-by-Side Statements", "Review Points (3Y)"])
+
+    with tab1:
+        options_with_none = ["None"] + labels
+        defaults = list(reversed(fy_labels[:3])) + list(reversed(q_labels[:2]))
+        defaults = (defaults + [l for l in labels if l not in defaults])[:5]
+
+        st.markdown("**Date & Type** — Choose any 10-K (`FY`) or 10-Q (`Q`) filing, or select `None` to hide a column:")
+        sel_cols = st.columns(5)
+        cols = []
+        for i in range(5):
+            with sel_cols[i]:
+                default_label = defaults[i] if i < len(defaults) else "None"
+                default_idx = options_with_none.index(default_label) if default_label in options_with_none else 0
+                chosen = st.selectbox(
+                    f"Col {i + 1}",
+                    options=options_with_none,
+                    index=default_idx,
+                    key=f"single_col_{ticker}_{i}",
+                )
+                if chosen != "None":
+                    cols.append((ticker, cik, all_periods[chosen]))
+
+        if cols:
+            render_side_by_side(cols)
+        else:
+            st.info("Select at least one period (non-'None') to display financial statements.")
+
+    with tab2:
+        render_review_points(review_target)
 
 else:
     raw = st.text_input(
@@ -505,6 +740,7 @@ else:
         value="NVDA, AMD, MU",
     )
     tickers = [t.strip().upper() for t in raw.split(",") if t.strip()][:5]
+    cols = []
     if tickers:
         sel_cols = st.columns(len(tickers))
         for i, t in enumerate(tickers):
@@ -530,249 +766,11 @@ else:
                 )
             if chosen != "None":
                 cols.append((t, cik, all_periods[chosen]))
-            if review_target is None and fy_labels:
-                review_target = (t, cik, comp_name, [all_periods[l] for l in fy_labels[:3]])
 
-if not cols:
-    st.info("Select at least one period (non-'None') to display financial statements.")
-    st.stop()
-
-def render_side_by_side(cols):
-    st.subheader("Official SEC Filing Links")
-    link_cols = st.columns(len(cols))
-    for i, (t, cik, s) in enumerate(cols):
-        with link_cols[i]:
-            st.markdown(f"**{t}** · `{s['period']}` · [SEC Filing]({sec_link(cik, s['accn'])})")
-
-    tables = build_comparison_table(cols)
-    for title, df in tables.items():
-        if title == "Cash Flow":
-            st.markdown(
-                "### Cash Flow "
-                "<span style='font-size:0.55em; font-weight:normal; color:#9aa0a6;'>"
-                "(Q columns show standalone 3-month quarter cash flow, not YTD cumulative)"
-                "</span>",
-                unsafe_allow_html=True,
-            )
-        else:
-            st.markdown(f"### {title}")
-        st.dataframe(df, use_container_width=True, height=(len(df) + 1) * 35 + 3)
-
-def render_review_points(review_target):
-    if review_target:
-        t, cik, comp_name, ann = review_target
-        st.subheader(f"Review Points — {t} ({comp_name})")
-
-        def badge(val, pass_th, exc_th=None):
-            if exc_th is not None and val >= exc_th:
-                return "🟢 Excellent"
-            if val >= pass_th:
-                return "🟢 Pass"
-            return "🟡 Watch"
-
-        # 1. Current Ratio
-        st.markdown("#### 1. Current Ratio (流動性比率 = Current Assets / Current Liabilities)")
-        st.caption("Recommended: **≥ 1.2** (check Quick Ratio if inventory is large).")
-        st.dataframe(
-            pd.DataFrame([
-                {
-                    "Source": s["end"][:7],
-                    "Current Assets": fmt_m(s["current_assets"]),
-                    "Current Liabilities": fmt_m(s["current_liabilities"]),
-                    "Ratio": f"{s['current_ratio']:.2f}",
-                    "Check": badge(s["current_ratio"], 1.2),
-                }
-                for s in ann
-            ]),
-            hide_index=True,
-            use_container_width=True,
-        )
-
-        # 2. Retained Earnings / Total Equity
-        st.markdown("#### 2. Retained Earnings / Total Equity")
-        st.caption("Higher = stronger self-funding power. Best compared against sector peers.")
-        st.dataframe(
-            pd.DataFrame([
-                {
-                    "Source": s["end"][:7],
-                    "Retained Earnings": fmt_m(s["retained_earnings"]),
-                    "Total Equity": fmt_m(s["total_equity"]),
-                    "Ratio": f"{s['re_to_eq']:.1f}%",
-                }
-                for s in ann
-            ]),
-            hide_index=True,
-            use_container_width=True,
-        )
-
-        # 3. Equity Ratio
-        st.markdown("#### 3. Equity Ratio (自己資本率 = Total Equity / Total Assets)")
-        st.caption("Recommended: **≥ 10% Pass**, **≥ 20% Excellent**.")
-        st.dataframe(
-            pd.DataFrame([
-                {
-                    "Source": s["end"][:7],
-                    "Total Equity": fmt_m(s["total_equity"]),
-                    "Total Assets": fmt_m(s["total_assets"]),
-                    "Ratio": f"{s['equity_ratio']:.1f}%",
-                    "Check": badge(s["equity_ratio"], 10.0, 20.0),
-                }
-                for s in ann
-            ]),
-            hide_index=True,
-            use_container_width=True,
-        )
-
-        # 4. Operating Cashflow Margin
-        st.markdown("#### 4. Operating Cashflow Margin (Op CF / Total Revenue)")
-        st.dataframe(
-            pd.DataFrame([
-                {
-                    "Source": s["end"][:7],
-                    "Op Cashflow": fmt_m(s["ocf"]),
-                    "Net Income": fmt_m(s["net_income"]),
-                    "Op CF - Net Income": fmt_m(s["ocf"] - s["net_income"]),
-                    "Revenue": fmt_m(s["revenue"]),
-                    "Ratio": f"{s['ocf_margin']:.2f}%",
-                }
-                for s in ann
-            ]),
-            hide_index=True,
-            use_container_width=True,
-        )
-
-        # 5. Share Buybacks & Dividends
-        st.markdown("#### 5. Share Buybacks & Dividends (自社株買い / 配当)")
-        st.dataframe(
-            pd.DataFrame([
-                {
-                    "Source": s["end"][:7],
-                    "Common Stock Repurchased": fmt_m(s["buybacks"]),
-                    "Dividends Paid": fmt_m(s["dividends"]),
-                    "Net Income": fmt_m(s["net_income"]),
-                    "Div Payout Ratio": f"{s['payout_ratio']:.2f}%" if s["payout_ratio"] is not None else "n/a",
-                }
-                for s in ann
-            ]),
-            hide_index=True,
-            use_container_width=True,
-        )
-
-        # 6. MB-10 Gross Profit Margin
-        st.markdown("#### 6. MB-10: Gross Profit Margin ((Revenue - COGS) / Revenue)")
-        st.caption("High margin suggests pricing power. Watch R&D and SG&A burden.")
-        st.dataframe(
-            pd.DataFrame([
-                {
-                    "Source": s["end"][:7],
-                    "Revenue": fmt_m(s["revenue"]),
-                    "COGS": fmt_m(s["cogs"]),
-                    "Ratio": f"{s['gross_margin']:.1f}%",
-                    "R&D": fmt_m(s["rd"]),
-                    "SG&A": fmt_m(s["sga"]),
-                }
-                for s in ann
-            ]),
-            hide_index=True,
-            use_container_width=True,
-        )
-
-        # 7. MB-13 R&D / Operating Income
-        st.markdown("#### 7. MB-13: R&D Expense / Operating Income")
-        st.caption("High R&D signals fierce competition / obsolescence risk. Some companies fold R&D into COGS.")
-        st.dataframe(
-            pd.DataFrame([
-                {
-                    "Source": s["end"][:7],
-                    "R&D Expense": fmt_m(s["rd"]),
-                    "Operating Income": fmt_m(s["operating_income"]),
-                    "Ratio": f"{s['rd_to_opinc']:.1f}%",
-                    "Inventory": fmt_m(s["inventory"]),
-                }
-                for s in ann
-            ]),
-            hide_index=True,
-            use_container_width=True,
-        )
-
-        # 8. Quick Ratio
-        st.markdown("#### 8. Quick Ratio ((Cash + Accounts Receivable) / Current Liabilities)")
-        st.caption("Measures instant debt-paying ability without selling inventory. Recommended: **≥ 1.0**.")
-        st.dataframe(
-            pd.DataFrame([
-                {
-                    "Source": s["end"][:7],
-                    "Cash + AR": fmt_m(s["cash"] + s["ar"]),
-                    "Current Liabilities": fmt_m(s["current_liabilities"]),
-                    "Ratio": f"{s['quick_ratio']:.2f}",
-                    "Check": badge(s["quick_ratio"], 1.0),
-                }
-                for s in ann
-            ]),
-            hide_index=True,
-            use_container_width=True,
-        )
-
-        # 9. Times Interest Earned (Interest Coverage)
-        st.markdown("#### 9. Times Interest Earned (Operating Income / Interest Expense)")
-        st.caption("Measures how safely earnings cover interest payments. Recommended: **≥ 5x Pass**, **≥ 10x Excellent**.")
-        st.dataframe(
-            pd.DataFrame([
-                {
-                    "Source": s["end"][:7],
-                    "Operating Income": fmt_m(s["operating_income"]),
-                    "Interest Expense": fmt_m(abs(s["interest_expense"])),
-                    "Coverage": f"{s['tie']:.1f} x" if s["tie"] is not None else "No Interest / N/A",
-                    "Check": badge(s["tie"], 5.0, 10.0) if s["tie"] is not None else "🟢 Debt-Free / Low Int",
-                }
-                for s in ann
-            ]),
-            hide_index=True,
-            use_container_width=True,
-        )
-
-        # 10. Liabilities-to-Equity Ratio
-        st.markdown("#### 10. Liabilities-to-Equity Ratio (Total Liabilities / Stockholders' Equity)")
-        st.caption("Lower means less reliance on debt. Compare against sector peers.")
-        st.dataframe(
-            pd.DataFrame([
-                {
-                    "Source": s["end"][:7],
-                    "Total Liabilities": fmt_m(s["total_liabilities"] if s["total_liabilities"] else (s["total_assets"] - s["total_equity"])),
-                    "Total Equity": fmt_m(s["total_equity"]),
-                    "Ratio": f"{s['liab_to_eq']:.2f} x",
-                }
-                for s in ann
-            ]),
-            hide_index=True,
-            use_container_width=True,
-        )
-
-        # 11. Return on Assets (ROA)
-        st.markdown("#### 11. Return on Assets (ROA = Net Income / Total Assets)")
-        st.caption("Measures profit generated from all assets without leverage distortion.")
-        st.dataframe(
-            pd.DataFrame([
-                {
-                    "Source": s["end"][:7],
-                    "Net Income": fmt_m(s["net_income"]),
-                    "Total Assets": fmt_m(s["total_assets"]),
-                    "ROA": f"{s['roa']:.1f}%",
-                }
-                for s in ann
-            ]),
-            hide_index=True,
-            use_container_width=True,
-        )
-
-if mode == "Single Company (Select up to 5 Periods)":
-    tab1, tab2 = st.tabs(["Side-by-Side Statements", "Review Points (3Y)"])
-    with tab1:
+    if cols:
         render_side_by_side(cols)
-    with tab2:
-        render_review_points(review_target)
-else:
-    render_side_by_side(cols)
+    else:
+        st.info("Select at least one period (non-'None') to display financial statements.")
 
 st.divider()
 st.caption("Educational research tool only — not financial advice. Data fetched from official SEC EDGAR filings.")
