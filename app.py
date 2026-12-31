@@ -96,6 +96,18 @@ TAG_MAP = {
     "ap": ["AccountsPayableCurrent"],
 }
 
+# Cash flow & D&A line items that SEC 10-Q filings report cumulatively (YTD)
+YTD_FLOW_KEYS = {
+    "ocf",
+    "icf",
+    "fcf_fin",
+    "capex",
+    "stock_issued",
+    "buybacks",
+    "dividends",
+    "da",
+}
+
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def get_ticker_cik_map() -> dict:
@@ -120,11 +132,12 @@ def get_company_facts(cik: str) -> dict:
     return r.json()
 
 
-def _extract_entries(us_gaap: dict, tags: list, form_type: str) -> dict:
+def _extract_entries(us_gaap: dict, tags: list, form_type: str, allow_ytd: bool = False) -> dict:
     """
     Merge entries across ALL fallback XBRL tags so companies that switched tags
-    between years (e.g., NVDA switching Revenues -> RevenueFromContract...)
-    keep their full historical timeline up to the latest filing.
+    between years keep their full historical timeline up to the latest filing.
+    For 10-Q items where allow_ytd=True (Cash Flow & D&A), store cumulative YTD
+    entries (3m, 6m, 9m) so we can compute standalone 3-month quarters by subtraction.
     """
     by_end = {}
     for tag in tags:
@@ -140,25 +153,77 @@ def _extract_entries(us_gaap: dict, tags: list, form_type: str) -> dict:
             if not end:
                 continue
             start = item.get("start")
+            days = None
             if start:
                 days = (pd.to_datetime(end) - pd.to_datetime(start)).days
                 if form_type == "10-K" and not (340 <= days <= 385):
                     continue
-                if form_type == "10-Q" and not (75 <= days <= 110):
-                    continue
+                if form_type == "10-Q":
+                    if allow_ytd:
+                        # Keep Q1 (~90d), Q2 YTD (~180d), Q3 YTD (~270d)
+                        if not (75 <= days <= 290):
+                            continue
+                    else:
+                        if not (75 <= days <= 110):
+                            continue
+            item_copy = dict(item)
+            item_copy["_days"] = days
             prev = by_end.get(end)
-            if prev is None or item.get("filed", "") > prev.get("filed", ""):
-                by_end[end] = item
+            if prev is None:
+                by_end[end] = item_copy
+            else:
+                prev_days = prev.get("_days") or 0
+                cur_days = days or 0
+                # For YTD cash flow on 10-Q, prefer longer YTD window for the same period end
+                if form_type == "10-Q" and allow_ytd and cur_days > prev_days + 20:
+                    by_end[end] = item_copy
+                elif cur_days >= prev_days - 20 and item_copy.get("filed", "") > prev.get("filed", ""):
+                    by_end[end] = item_copy
     return by_end
+
+
+def _standalone_q_value(data_map: dict, end: str) -> float:
+    """
+    Convert a 10-Q cumulative YTD value (Q2 ~180d, Q3 ~270d) into a
+    standalone 3-month quarter value by subtracting the prior quarter's YTD
+    with the same fiscal start date.
+    """
+    entry = data_map.get(end)
+    if not entry or entry.get("val") is None:
+        return 0.0
+    val = float(entry["val"])
+    days = entry.get("_days")
+    start = entry.get("start")
+    if days is None or start is None or days <= 110:
+        return val  # Already standalone 3-month (Q1) or point-in-time balance sheet item
+
+    # Find the most recent prior entry that shares the exact same fiscal-year start date
+    candidates = [
+        (p_end, p_entry)
+        for p_end, p_entry in data_map.items()
+        if p_end < end
+        and p_entry.get("start") == start
+        and p_entry.get("_days") is not None
+        and 45 <= (days - p_entry["_days"]) <= 120
+    ]
+    if candidates:
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        prev_val = float(candidates[0][1]["val"])
+        return val - prev_val
+    return val
 
 
 def _build_snapshot(extracted: dict, end: str, form_type: str) -> dict:
     label_prefix = "FY" if form_type == "10-K" else "Q"
     snap = {"period": f"{end[:7]}:{label_prefix}", "end": end, "form": form_type}
     snap["accn"] = extracted["revenue"].get(end, {}).get("accn")
+
     for k, data_map in extracted.items():
-        entry = data_map.get(end)
-        snap[k] = float(entry["val"]) if entry and entry.get("val") is not None else 0.0
+        if form_type == "10-Q" and k in YTD_FLOW_KEYS:
+            snap[k] = _standalone_q_value(data_map, end)
+        else:
+            entry = data_map.get(end)
+            snap[k] = float(entry["val"]) if entry and entry.get("val") is not None else 0.0
 
     # Derived metrics
     if snap["gross_profit"] == 0 and snap["revenue"] and snap["cogs"]:
@@ -221,8 +286,11 @@ def get_all_periods(facts: dict) -> dict[str, dict]:
     to its full financial snapshot, sorted newest first.
     """
     us_gaap = facts.get("facts", {}).get("us-gaap", {})
-    ext_k = {k: _extract_entries(us_gaap, tags, "10-K") for k, tags in TAG_MAP.items()}
-    ext_q = {k: _extract_entries(us_gaap, tags, "10-Q") for k, tags in TAG_MAP.items()}
+    ext_k = {k: _extract_entries(us_gaap, tags, "10-K", allow_ytd=False) for k, tags in TAG_MAP.items()}
+    ext_q = {
+        k: _extract_entries(us_gaap, tags, "10-Q", allow_ytd=(k in YTD_FLOW_KEYS))
+        for k, tags in TAG_MAP.items()
+    }
 
     items = []
     for end in ext_k["revenue"].keys():
@@ -346,7 +414,6 @@ if mode == "Single Company (Select up to 5 Periods)":
     fy_labels = [l for l in labels if l.endswith(":FY")]
     q_labels = [l for l in labels if l.endswith(":Q")]
 
-    # Sensible default: 3 most recent FYs (oldest->newest) + 2 most recent Qs (oldest->newest)
     defaults = list(reversed(fy_labels[:3])) + list(reversed(q_labels[:2]))
     defaults = (defaults + [l for l in labels if l not in defaults])[:5]
 
@@ -411,7 +478,16 @@ with tab1:
 
     tables = build_comparison_table(cols)
     for title, df in tables.items():
-        st.markdown(f"### {title}")
+        if title == "Cash Flow":
+            st.markdown(
+                "### Cash Flow "
+                "<span style='font-size:0.55em; font-weight:normal; color:#9aa0a6;'>"
+                "(Q columns show standalone 3-month quarter cash flow, not YTD cumulative)"
+                "</span>",
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(f"### {title}")
         st.dataframe(df, use_container_width=True)
 
 with tab2:
