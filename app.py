@@ -537,9 +537,7 @@ if not cols:
     st.info("Select at least one period (non-'None') to display financial statements.")
     st.stop()
 
-tab1, tab2 = st.tabs(["Side-by-Side Statements", "Review Points (3Y)"])
-
-with tab1:
+def render_side_by_side(cols):
     st.subheader("Official SEC Filing Links")
     link_cols = st.columns(len(cols))
     for i, (t, cik, s) in enumerate(cols):
@@ -560,7 +558,8 @@ with tab1:
             st.markdown(f"### {title}")
         st.dataframe(df, use_container_width=True)
 
-with tab2:
+
+def render_review_points(review_target):
     if review_target:
         t, cik, comp_name, ann = review_target
         st.subheader(f"Review Points — {t} ({comp_name})")
@@ -766,6 +765,15 @@ with tab2:
             hide_index=True,
             use_container_width=True,
         )
+
+if mode == "Single Company (Select up to 5 Periods)":
+    tab1, tab2 = st.tabs(["Side-by-Side Statements", "Review Points (3Y)"])
+    with tab1:
+        render_side_by_side(cols)
+    with tab2:
+        render_review_points(review_target)
+else:
+    render_side_by_side(cols)
 
 st.divider()
 st.caption("Educational research tool only — not financial advice. Data fetched from official SEC EDGAR filings.")
