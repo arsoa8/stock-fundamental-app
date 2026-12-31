@@ -11,7 +11,7 @@ st.set_page_config(
 )
 
 # --- SEC EDGAR Configuration ---
-# You can override this in Streamlit Community Cloud -> App Settings -> Secrets:
+# Override in Streamlit Community Cloud -> App Settings -> Secrets:
 # SEC_USER_AGENT = "MyStockResearchApp/1.0 (your-email@example.com)"
 DEFAULT_UA = os.environ.get(
     "SEC_USER_AGENT",
@@ -122,8 +122,9 @@ def get_company_facts(cik: str) -> dict:
 
 def _extract_entries(us_gaap: dict, tags: list, form_type: str) -> dict:
     """
-    Extract period_end -> entry dict for a given form type ('10-K' or '10-Q').
-    Prefers USD units and the most recently filed value for each period end.
+    Merge entries across ALL fallback XBRL tags so companies that switched tags
+    between years (e.g., NVDA switching Revenues -> RevenueFromContract...)
+    keep their full historical timeline up to the latest filing.
     """
     by_end = {}
     for tag in tags:
@@ -135,7 +136,6 @@ def _extract_entries(us_gaap: dict, tags: list, form_type: str) -> dict:
         for item in units["USD"]:
             if item.get("form") != form_type:
                 continue
-            # Filter quarterly flow items to ~3 months if start/end present
             end = item.get("end")
             if not end:
                 continue
@@ -149,92 +149,91 @@ def _extract_entries(us_gaap: dict, tags: list, form_type: str) -> dict:
             prev = by_end.get(end)
             if prev is None or item.get("filed", "") > prev.get("filed", ""):
                 by_end[end] = item
-        if by_end:
-            break
     return by_end
 
 
-def get_annual_periods(facts: dict, n: int = 3) -> list[dict]:
-    """Return the latest n annual (10-K) financial snapshots."""
+def _build_snapshot(extracted: dict, end: str, form_type: str) -> dict:
+    label_prefix = "FY" if form_type == "10-K" else "Q"
+    snap = {"period": f"{end[:7]}:{label_prefix}", "end": end, "form": form_type}
+    snap["accn"] = extracted["revenue"].get(end, {}).get("accn")
+    for k, data_map in extracted.items():
+        entry = data_map.get(end)
+        snap[k] = float(entry["val"]) if entry and entry.get("val") is not None else 0.0
+
+    # Derived metrics
+    if snap["gross_profit"] == 0 and snap["revenue"] and snap["cogs"]:
+        snap["gross_profit"] = snap["revenue"] - snap["cogs"]
+    snap["ebitda"] = snap["operating_income"] + snap["da"]
+    snap["fcf"] = snap["ocf"] - abs(snap["capex"])
+    snap["payout_ratio"] = (
+        (abs(snap["dividends"]) / snap["net_income"] * 100.0)
+        if snap["net_income"] > 0
+        else None
+    )
+
+    # Cash Conversion Cycle
+    days_basis = 365.0 if form_type == "10-K" else 91.25
+    snap["dio"] = (snap["inventory"] / snap["cogs"] * days_basis) if snap["cogs"] > 0 else 0.0
+    snap["dso"] = (snap["ar"] / snap["revenue"] * days_basis) if snap["revenue"] > 0 else 0.0
+    snap["dpo"] = (snap["ap"] / snap["cogs"] * days_basis) if snap["cogs"] > 0 else 0.0
+    snap["ccc"] = snap["dio"] + snap["dso"] - snap["dpo"]
+
+    # DuPont Framework
+    rev = snap["revenue"]
+    assets = snap["total_assets"]
+    equity = snap["total_equity"]
+    snap["dp_prof"] = (snap["net_income"] / rev) if rev else 0.0
+    snap["dp_eff"] = (rev / assets) if assets else 0.0
+    snap["dp_lev"] = (assets / equity) if equity else 0.0
+    snap["dp_roe"] = snap["dp_prof"] * snap["dp_eff"] * snap["dp_lev"]
+
+    # Review Points
+    snap["current_ratio"] = (
+        snap["current_assets"] / snap["current_liabilities"]
+        if snap["current_liabilities"]
+        else 0.0
+    )
+    snap["re_to_eq"] = (
+        snap["retained_earnings"] / snap["total_equity"] * 100.0
+        if snap["total_equity"]
+        else 0.0
+    )
+    snap["equity_ratio"] = (
+        snap["total_equity"] / snap["total_assets"] * 100.0
+        if snap["total_assets"]
+        else 0.0
+    )
+    snap["ocf_margin"] = (snap["ocf"] / snap["revenue"] * 100.0) if snap["revenue"] else 0.0
+    snap["gross_margin"] = (
+        snap["gross_profit"] / snap["revenue"] * 100.0 if snap["revenue"] else 0.0
+    )
+    snap["rd_to_opinc"] = (
+        snap["rd"] / snap["operating_income"] * 100.0
+        if snap["operating_income"] > 0
+        else 0.0
+    )
+    return snap
+
+
+def get_all_periods(facts: dict) -> dict[str, dict]:
+    """
+    Return a dict mapping Date&Type label (e.g. '2026-01:FY', '2026-10:Q')
+    to its full financial snapshot, sorted newest first.
+    """
     us_gaap = facts.get("facts", {}).get("us-gaap", {})
-    rev_entries = _extract_entries(us_gaap, TAG_MAP["revenue"], "10-K")
-    if not rev_entries:
-        return []
-    ends = sorted(rev_entries.keys(), reverse=True)[:n]
-    return _build_snapshots(us_gaap, ends, "10-K", "FY")
+    ext_k = {k: _extract_entries(us_gaap, tags, "10-K") for k, tags in TAG_MAP.items()}
+    ext_q = {k: _extract_entries(us_gaap, tags, "10-Q") for k, tags in TAG_MAP.items()}
 
+    items = []
+    for end in ext_k["revenue"].keys():
+        snap = _build_snapshot(ext_k, end, "10-K")
+        items.append((end, snap["period"], snap))
+    for end in ext_q["revenue"].keys():
+        snap = _build_snapshot(ext_q, end, "10-Q")
+        items.append((end, snap["period"], snap))
 
-def get_quarterly_periods(facts: dict, n: int = 2) -> list[dict]:
-    """Return the latest n quarterly (10-Q) financial snapshots."""
-    us_gaap = facts.get("facts", {}).get("us-gaap", {})
-    rev_entries = _extract_entries(us_gaap, TAG_MAP["revenue"], "10-Q")
-    if not rev_entries:
-        return []
-    ends = sorted(rev_entries.keys(), reverse=True)[:n]
-    return _build_snapshots(us_gaap, ends, "10-Q", "Q")
-
-
-def _build_snapshots(us_gaap: dict, ends: list[str], form_type: str, label_prefix: str) -> list[dict]:
-    extracted = {k: _extract_entries(us_gaap, tags, form_type) for k, tags in TAG_MAP.items()}
-    snapshots = []
-    for end in sorted(ends):
-        snap = {"period": f"{end[:7]}:{label_prefix}", "end": end, "form": form_type}
-        accn = extracted["revenue"].get(end, {}).get("accn")
-        snap["accn"] = accn
-        for k, data_map in extracted.items():
-            entry = data_map.get(end)
-            snap[k] = float(entry["val"]) if entry and entry.get("val") is not None else 0.0
-        # Derived metrics
-        if snap["gross_profit"] == 0 and snap["revenue"] and snap["cogs"]:
-            snap["gross_profit"] = snap["revenue"] - snap["cogs"]
-        snap["ebitda"] = snap["operating_income"] + snap["da"]
-        snap["fcf"] = snap["ocf"] - abs(snap["capex"])
-        snap["payout_ratio"] = (
-            (abs(snap["dividends"]) / snap["net_income"] * 100.0)
-            if snap["net_income"] > 0
-            else None
-        )
-        # Cash Conversion Cycle (annualized days basis)
-        days_basis = 365.0 if form_type == "10-K" else 91.25
-        snap["dio"] = (snap["inventory"] / snap["cogs"] * days_basis) if snap["cogs"] > 0 else 0.0
-        snap["dso"] = (snap["ar"] / snap["revenue"] * days_basis) if snap["revenue"] > 0 else 0.0
-        snap["dpo"] = (snap["ap"] / snap["cogs"] * days_basis) if snap["cogs"] > 0 else 0.0
-        snap["ccc"] = snap["dio"] + snap["dso"] - snap["dpo"]
-        # DuPont Framework
-        rev = snap["revenue"]
-        assets = snap["total_assets"]
-        equity = snap["total_equity"]
-        snap["dp_prof"] = (snap["net_income"] / rev) if rev else 0.0
-        snap["dp_eff"] = (rev / assets) if assets else 0.0
-        snap["dp_lev"] = (assets / equity) if equity else 0.0
-        snap["dp_roe"] = snap["dp_prof"] * snap["dp_eff"] * snap["dp_lev"]
-        # Review Points
-        snap["current_ratio"] = (
-            snap["current_assets"] / snap["current_liabilities"]
-            if snap["current_liabilities"]
-            else 0.0
-        )
-        snap["re_to_eq"] = (
-            snap["retained_earnings"] / snap["total_equity"] * 100.0
-            if snap["total_equity"]
-            else 0.0
-        )
-        snap["equity_ratio"] = (
-            snap["total_equity"] / snap["total_assets"] * 100.0
-            if snap["total_assets"]
-            else 0.0
-        )
-        snap["ocf_margin"] = (snap["ocf"] / snap["revenue"] * 100.0) if snap["revenue"] else 0.0
-        snap["gross_margin"] = (
-            snap["gross_profit"] / snap["revenue"] * 100.0 if snap["revenue"] else 0.0
-        )
-        snap["rd_to_opinc"] = (
-            snap["rd"] / snap["operating_income"] * 100.0
-            if snap["operating_income"] > 0
-            else 0.0
-        )
-        snapshots.append(snap)
-    return snapshots
+    items.sort(key=lambda x: x[0], reverse=True)
+    return {label: snap for _, label, snap in items}
 
 
 def fmt_m(val: float) -> str:
@@ -320,7 +319,7 @@ st.caption("Powered by official SEC EDGAR XBRL filings (free `data.sec.gov` API,
 
 mode = st.radio(
     "Comparison Mode",
-    ["Single Company (3 FY + 2 Recent Quarters)", "Compare Same-Sector Peers (Latest FY)"],
+    ["Single Company (Select up to 5 Periods)", "Compare Same-Sector Peers (Choose Ticker & Date/Type)"],
     horizontal=True,
 )
 
@@ -330,7 +329,10 @@ except Exception as e:
     st.error(f"Could not load SEC ticker list: {e}")
     st.stop()
 
-if mode == "Single Company (3 FY + 2 Recent Quarters)":
+cols = []
+review_target = None
+
+if mode == "Single Company (Select up to 5 Periods)":
     ticker = st.text_input("Enter US Ticker Symbol", value="NVDA").strip().upper()
     if ticker not in ticker_map:
         st.warning(f"Ticker '{ticker}' not found in SEC EDGAR database.")
@@ -338,36 +340,67 @@ if mode == "Single Company (3 FY + 2 Recent Quarters)":
     cik, comp_name = ticker_map[ticker]
     with st.spinner(f"Fetching official SEC filings for {ticker} ({comp_name})..."):
         facts = get_company_facts(cik)
-        annuals = get_annual_periods(facts, n=3)
-        quarters = get_quarterly_periods(facts, n=2)
-    cols = [(ticker, cik, s) for s in annuals] + [(ticker, cik, s) for s in quarters]
-    review_target = (ticker, cik, comp_name, annuals)
+        all_periods = get_all_periods(facts)
+
+    labels = list(all_periods.keys())
+    fy_labels = [l for l in labels if l.endswith(":FY")]
+    q_labels = [l for l in labels if l.endswith(":Q")]
+
+    # Sensible default: 3 most recent FYs (oldest->newest) + 2 most recent Qs (oldest->newest)
+    defaults = list(reversed(fy_labels[:3])) + list(reversed(q_labels[:2]))
+    defaults = (defaults + [l for l in labels if l not in defaults])[:5]
+
+    st.markdown("**Date & Type** — Choose any 10-K (`FY`) or 10-Q (`Q`) filing for each column:")
+    sel_cols = st.columns(5)
+    for i in range(5):
+        with sel_cols[i]:
+            default_idx = labels.index(defaults[i]) if i < len(defaults) else 0
+            chosen = st.selectbox(
+                f"Col {i + 1}",
+                options=labels,
+                index=default_idx,
+                key=f"single_col_{ticker}_{i}",
+            )
+            cols.append((ticker, cik, all_periods[chosen]))
+
+    review_target = (ticker, cik, comp_name, [all_periods[l] for l in fy_labels[:3]])
+
 else:
     raw = st.text_input(
         "Enter up to 5 US Tickers (comma-separated)",
         value="NVDA, AMD, MU",
     )
     tickers = [t.strip().upper() for t in raw.split(",") if t.strip()][:5]
-    cols = []
-    review_target = None
-    for t in tickers:
-        if t not in ticker_map:
-            st.warning(f"Skipping unknown ticker: {t}")
-            continue
-        cik, comp_name = ticker_map[t]
-        with st.spinner(f"Fetching {t}..."):
-            facts = get_company_facts(cik)
-            ann = get_annual_periods(facts, n=3)
-        if ann:
-            cols.append((t, cik, ann[-1]))
-            if review_target is None:
-                review_target = (t, cik, comp_name, ann)
+    if tickers:
+        sel_cols = st.columns(len(tickers))
+        for i, t in enumerate(tickers):
+            if t not in ticker_map:
+                with sel_cols[i]:
+                    st.warning(f"Unknown: {t}")
+                continue
+            cik, comp_name = ticker_map[t]
+            with st.spinner(f"Fetching {t}..."):
+                facts = get_company_facts(cik)
+                all_periods = get_all_periods(facts)
+            labels = list(all_periods.keys())
+            fy_labels = [l for l in labels if l.endswith(":FY")]
+            default_idx = labels.index(fy_labels[0]) if fy_labels else 0
+            with sel_cols[i]:
+                chosen = st.selectbox(
+                    f"{t} (Date & Type)",
+                    options=labels,
+                    index=default_idx,
+                    key=f"peer_col_{t}_{i}",
+                )
+            cols.append((t, cik, all_periods[chosen]))
+            if review_target is None and fy_labels:
+                review_target = (t, cik, comp_name, [all_periods[l] for l in fy_labels[:3]])
 
 if not cols:
     st.info("No financial statements found for the selected ticker(s).")
     st.stop()
 
-tab1, tab2 = st.tabs(["Side-by-Side Statements", "Hanako Review Points (3Y)"])
+tab1, tab2 = st.tabs(["Side-by-Side Statements", "Review Points (3Y)"])
 
 with tab1:
     st.subheader("Official SEC Filing Links")
@@ -385,7 +418,6 @@ with tab2:
     if review_target:
         t, cik, comp_name, ann = review_target
         st.subheader(f"Review Points — {t} ({comp_name})")
-        ann_rev = list(reversed(ann))  # Latest first, matching class tool
 
         def badge(val, pass_th, exc_th=None):
             if exc_th is not None and val >= exc_th:
@@ -406,7 +438,7 @@ with tab2:
                     "Ratio": f"{s['current_ratio']:.2f}",
                     "Check": badge(s["current_ratio"], 1.2),
                 }
-                for s in ann_rev
+                for s in ann
             ]),
             hide_index=True,
             use_container_width=True,
@@ -423,7 +455,7 @@ with tab2:
                     "Total Equity": fmt_m(s["total_equity"]),
                     "Ratio": f"{s['re_to_eq']:.1f}%",
                 }
-                for s in ann_rev
+                for s in ann
             ]),
             hide_index=True,
             use_container_width=True,
@@ -441,7 +473,7 @@ with tab2:
                     "Ratio": f"{s['equity_ratio']:.1f}%",
                     "Check": badge(s["equity_ratio"], 10.0, 20.0),
                 }
-                for s in ann_rev
+                for s in ann
             ]),
             hide_index=True,
             use_container_width=True,
@@ -459,7 +491,7 @@ with tab2:
                     "Revenue": fmt_m(s["revenue"]),
                     "Ratio": f"{s['ocf_margin']:.2f}%",
                 }
-                for s in ann_rev
+                for s in ann
             ]),
             hide_index=True,
             use_container_width=True,
@@ -476,7 +508,7 @@ with tab2:
                     "Net Income": fmt_m(s["net_income"]),
                     "Div Payout Ratio": f"{s['payout_ratio']:.2f}%" if s["payout_ratio"] is not None else "n/a",
                 }
-                for s in ann_rev
+                for s in ann
             ]),
             hide_index=True,
             use_container_width=True,
@@ -495,7 +527,7 @@ with tab2:
                     "R&D": fmt_m(s["rd"]),
                     "SG&A": fmt_m(s["sga"]),
                 }
-                for s in ann_rev
+                for s in ann
             ]),
             hide_index=True,
             use_container_width=True,
@@ -513,7 +545,7 @@ with tab2:
                     "Ratio": f"{s['rd_to_opinc']:.1f}%",
                     "Inventory": fmt_m(s["inventory"]),
                 }
-                for s in ann_rev
+                for s in ann
             ]),
             hide_index=True,
             use_container_width=True,
