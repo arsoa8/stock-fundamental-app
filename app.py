@@ -211,36 +211,38 @@ def _standalone_q_value(data_map: dict, end: str) -> float:
     return val
 
 
-def _format_period_label(end: str, form_type: str, rev_entry: dict | None) -> str:
+def _format_period_label(end: str, form_type: str, rev_entry: dict | None, fy_end_month: int | None = None) -> str:
     """
-    Format SEC EDGAR period end + fiscal metadata into a clear label:
-      - 10-K: 'FY2026 (2026-01)'
-      - 10-Q: 'FY2027 Q3 (2026-10)' (uses SEC 'fy' and 'fp' when available)
+    Compute the TRUE fiscal year and quarter directly from the period's own `end` date
+    (NOT from SEC's `fy` field, which reflects the *filing* year and causes comparative
+    prior-year numbers inside a 2026 10-K/10-Q to all be mislabeled as FY2026 / FY2027).
     """
-    ym = end[:7]
-    if form_type == "10-K":
-        fy = rev_entry.get("fy") if rev_entry else None
-        if fy:
-            return f"FY{fy} ({ym})"
-        return f"FY ({ym})"
-
-    # 10-Q: prefer SEC-reported fiscal year & quarter (fp = Q1/Q2/Q3)
-    fp = (rev_entry.get("fp") or "").upper() if rev_entry else ""
-    fy = rev_entry.get("fy") if rev_entry else None
-    if fp in {"Q1", "Q2", "Q3", "Q4"} and fy:
-        return f"FY{fy} {fp} ({ym})"
-    if fp in {"Q1", "Q2", "Q3", "Q4"}:
-        return f"{end[:4]} {fp} ({ym})"
-
-    # Fallback: calendar quarter from period end month
+    year = int(end[:4])
     month = int(end[5:7])
-    cal_q = (month - 1) // 3 + 1
-    return f"{end[:4]} Q{cal_q} ({ym})"
+    ym = end[:7]
+
+    if fy_end_month is None:
+        fy_end_month = 12
+
+    # If the company's fiscal year ends in Jan–May (e.g. NVDA ends in Jan),
+    # then a period ending after fy_end_month belongs to fiscal year (year + 1).
+    if fy_end_month == 12:
+        calc_fy = year
+    else:
+        calc_fy = year if month <= fy_end_month else year + 1
+
+    if form_type == "10-K":
+        return f"FY{calc_fy} ({ym})"
+
+    # Quarter number (1..4) relative to fiscal year end month
+    months_since_fy_end = (month - fy_end_month - 1) % 12 + 1
+    calc_q = (months_since_fy_end - 1) // 3 + 1
+    return f"FY{calc_fy} Q{calc_q} ({ym})"
 
 
-def _build_snapshot(extracted: dict, end: str, form_type: str) -> dict:
+def _build_snapshot(extracted: dict, end: str, form_type: str, fy_end_month: int | None = None) -> dict:
     rev_entry = extracted["revenue"].get(end, {})
-    label = _format_period_label(end, form_type, rev_entry)
+    label = _format_period_label(end, form_type, rev_entry, fy_end_month)
     snap = {"period": label, "end": end, "form": form_type}
     snap["accn"] = rev_entry.get("accn")
 
@@ -308,7 +310,7 @@ def _build_snapshot(extracted: dict, end: str, form_type: str) -> dict:
 
 def get_all_periods(facts: dict) -> dict[str, dict]:
     """
-    Return a dict mapping clear Date&Type label (e.g. 'FY2026 (2026-01)',
+    Return a dict mapping accurate Date&Type label (e.g. 'FY2026 (2026-01)',
     'FY2027 Q3 (2026-10)') to its full financial snapshot, sorted newest first.
     """
     us_gaap = facts.get("facts", {}).get("us-gaap", {})
@@ -318,12 +320,16 @@ def get_all_periods(facts: dict) -> dict[str, dict]:
         for k, tags in TAG_MAP.items()
     }
 
+    # Infer company's fiscal year-end month from its most recent 10-K period end
+    k_ends = sorted(ext_k["revenue"].keys(), reverse=True)
+    fy_end_month = int(k_ends[0][5:7]) if k_ends else 12
+
     items = []
     for end in ext_k["revenue"].keys():
-        snap = _build_snapshot(ext_k, end, "10-K")
+        snap = _build_snapshot(ext_k, end, "10-K", fy_end_month)
         items.append((end, snap["period"], snap))
     for end in ext_q["revenue"].keys():
-        snap = _build_snapshot(ext_q, end, "10-Q")
+        snap = _build_snapshot(ext_q, end, "10-Q", fy_end_month)
         items.append((end, snap["period"], snap))
 
     items.sort(key=lambda x: x[0], reverse=True)
@@ -351,9 +357,24 @@ def sec_link(cik: str, accn: str | None) -> str:
     return f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{accn_nodash}/"
 
 
+def _make_unique_names(names: list[str]) -> list[str]:
+    """Ensure DataFrame column names are always unique so Arrow/Streamlit never crashes."""
+    counts = {}
+    unique = []
+    for name in names:
+        if name not in counts:
+            counts[name] = 1
+            unique.append(name)
+        else:
+            counts[name] += 1
+            unique.append(f"{name} ({counts[name]})")
+    return unique
+
+
 def build_comparison_table(cols: list[tuple[str, str, dict]]) -> dict[str, pd.DataFrame]:
     """Build Income Statement, Cash Flow, CCC, and DuPont tables for side-by-side columns."""
-    col_names = [f"{t} ({s['period']})" for t, _, s in cols]
+    raw_names = [f"{t} ({s['period']})" for t, _, s in cols]
+    col_names = _make_unique_names(raw_names)
 
     is_rows = [
         ("Revenue", lambda s: fmt_pct_amt(s["revenue"], s["revenue"])),
