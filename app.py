@@ -347,7 +347,7 @@ def fmt_m(val: float) -> str:
 
 def fmt_pct_amt(val: float, rev: float) -> str:
     pct = (val / rev * 100.0) if rev else 0.0
-    return f"{pct:.1f}% ({fmt_m(val)})"
+    return f"{fmt_m(val)} ({pct:.1f}%)"
 
 
 def sec_link(cik: str, accn: str | None) -> str:
