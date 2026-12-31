@@ -86,6 +86,7 @@ TAG_MAP = {
     "current_assets": ["AssetsCurrent"],
     "current_liabilities": ["LiabilitiesCurrent"],
     "total_assets": ["Assets"],
+    "total_liabilities": ["Liabilities"],
     "total_equity": [
         "StockholdersEquity",
         "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
@@ -305,6 +306,22 @@ def _build_snapshot(extracted: dict, end: str, form_type: str, fy_end_month: int
         if snap["operating_income"] > 0
         else 0.0
     )
+
+    # Solvency, Liquidity & ROA Metrics
+    quick_assets = snap["cash"] + snap["ar"]
+    snap["quick_ratio"] = (
+        quick_assets / snap["current_liabilities"]
+        if snap["current_liabilities"]
+        else 0.0
+    )
+    snap["tie"] = (
+        snap["operating_income"] / abs(snap["interest_expense"])
+        if snap["interest_expense"] != 0
+        else None
+    )
+    total_liab = snap["total_liabilities"] if snap["total_liabilities"] else (snap["total_assets"] - snap["total_equity"])
+    snap["liab_to_eq"] = (total_liab / snap["total_equity"]) if snap["total_equity"] else 0.0
+    snap["roa"] = (snap["net_income"] / snap["total_assets"] * 100.0) if snap["total_assets"] else 0.0
     return snap
 
 
@@ -673,6 +690,76 @@ with tab2:
                     "Operating Income": fmt_m(s["operating_income"]),
                     "Ratio": f"{s['rd_to_opinc']:.1f}%",
                     "Inventory": fmt_m(s["inventory"]),
+                }
+                for s in ann
+            ]),
+            hide_index=True,
+            use_container_width=True,
+        )
+
+        # 8. Quick Ratio
+        st.markdown("#### 8. Quick Ratio ((Cash + Accounts Receivable) / Current Liabilities)")
+        st.caption("Measures instant debt-paying ability without selling inventory. Recommended: **≥ 1.0**.")
+        st.dataframe(
+            pd.DataFrame([
+                {
+                    "Source": s["end"][:7],
+                    "Cash + AR": fmt_m(s["cash"] + s["ar"]),
+                    "Current Liabilities": fmt_m(s["current_liabilities"]),
+                    "Ratio": f"{s['quick_ratio']:.2f}",
+                    "Check": badge(s["quick_ratio"], 1.0),
+                }
+                for s in ann
+            ]),
+            hide_index=True,
+            use_container_width=True,
+        )
+
+        # 9. Times Interest Earned (Interest Coverage)
+        st.markdown("#### 9. Times Interest Earned (Operating Income / Interest Expense)")
+        st.caption("Measures how safely earnings cover interest payments. Recommended: **≥ 5x Pass**, **≥ 10x Excellent**.")
+        st.dataframe(
+            pd.DataFrame([
+                {
+                    "Source": s["end"][:7],
+                    "Operating Income": fmt_m(s["operating_income"]),
+                    "Interest Expense": fmt_m(abs(s["interest_expense"])),
+                    "Coverage": f"{s['tie']:.1f} x" if s["tie"] is not None else "No Interest / N/A",
+                    "Check": badge(s["tie"], 5.0, 10.0) if s["tie"] is not None else "🟢 Debt-Free / Low Int",
+                }
+                for s in ann
+            ]),
+            hide_index=True,
+            use_container_width=True,
+        )
+
+        # 10. Liabilities-to-Equity Ratio
+        st.markdown("#### 10. Liabilities-to-Equity Ratio (Total Liabilities / Stockholders' Equity)")
+        st.caption("Lower means less reliance on debt. Compare against sector peers.")
+        st.dataframe(
+            pd.DataFrame([
+                {
+                    "Source": s["end"][:7],
+                    "Total Liabilities": fmt_m(s["total_liabilities"] if s["total_liabilities"] else (s["total_assets"] - s["total_equity"])),
+                    "Total Equity": fmt_m(s["total_equity"]),
+                    "Ratio": f"{s['liab_to_eq']:.2f} x",
+                }
+                for s in ann
+            ]),
+            hide_index=True,
+            use_container_width=True,
+        )
+
+        # 11. Return on Assets (ROA)
+        st.markdown("#### 11. Return on Assets (ROA = Net Income / Total Assets)")
+        st.caption("Measures profit generated from all assets without leverage distortion.")
+        st.dataframe(
+            pd.DataFrame([
+                {
+                    "Source": s["end"][:7],
+                    "Net Income": fmt_m(s["net_income"]),
+                    "Total Assets": fmt_m(s["total_assets"]),
+                    "ROA": f"{s['roa']:.1f}%",
                 }
                 for s in ann
             ]),
