@@ -556,7 +556,7 @@ def render_side_by_side(cols):
             )
         else:
             st.markdown(f"### {title}")
-st.dataframe(df, use_container_width=True, height=(len(df) + 1) * 35 + 3)
+        st.dataframe(df, use_container_width=True, height=(len(df) + 1) * 35 + 3)
 
 def render_review_points(review_target):
     if review_target:
