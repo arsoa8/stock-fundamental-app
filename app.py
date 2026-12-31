@@ -174,7 +174,6 @@ def _extract_entries(us_gaap: dict, tags: list, form_type: str, allow_ytd: bool 
             else:
                 prev_days = prev.get("_days") or 0
                 cur_days = days or 0
-                # For YTD cash flow on 10-Q, prefer longer YTD window for the same period end
                 if form_type == "10-Q" and allow_ytd and cur_days > prev_days + 20:
                     by_end[end] = item_copy
                 elif cur_days >= prev_days - 20 and item_copy.get("filed", "") > prev.get("filed", ""):
@@ -195,9 +194,8 @@ def _standalone_q_value(data_map: dict, end: str) -> float:
     days = entry.get("_days")
     start = entry.get("start")
     if days is None or start is None or days <= 110:
-        return val  # Already standalone 3-month (Q1) or point-in-time balance sheet item
+        return val
 
-    # Find the most recent prior entry that shares the exact same fiscal-year start date
     candidates = [
         (p_end, p_entry)
         for p_end, p_entry in data_map.items()
@@ -213,10 +211,38 @@ def _standalone_q_value(data_map: dict, end: str) -> float:
     return val
 
 
+def _format_period_label(end: str, form_type: str, rev_entry: dict | None) -> str:
+    """
+    Format SEC EDGAR period end + fiscal metadata into a clear label:
+      - 10-K: 'FY2026 (2026-01)'
+      - 10-Q: 'FY2027 Q3 (2026-10)' (uses SEC 'fy' and 'fp' when available)
+    """
+    ym = end[:7]
+    if form_type == "10-K":
+        fy = rev_entry.get("fy") if rev_entry else None
+        if fy:
+            return f"FY{fy} ({ym})"
+        return f"FY ({ym})"
+
+    # 10-Q: prefer SEC-reported fiscal year & quarter (fp = Q1/Q2/Q3)
+    fp = (rev_entry.get("fp") or "").upper() if rev_entry else ""
+    fy = rev_entry.get("fy") if rev_entry else None
+    if fp in {"Q1", "Q2", "Q3", "Q4"} and fy:
+        return f"FY{fy} {fp} ({ym})"
+    if fp in {"Q1", "Q2", "Q3", "Q4"}:
+        return f"{end[:4]} {fp} ({ym})"
+
+    # Fallback: calendar quarter from period end month
+    month = int(end[5:7])
+    cal_q = (month - 1) // 3 + 1
+    return f"{end[:4]} Q{cal_q} ({ym})"
+
+
 def _build_snapshot(extracted: dict, end: str, form_type: str) -> dict:
-    label_prefix = "FY" if form_type == "10-K" else "Q"
-    snap = {"period": f"{end[:7]}:{label_prefix}", "end": end, "form": form_type}
-    snap["accn"] = extracted["revenue"].get(end, {}).get("accn")
+    rev_entry = extracted["revenue"].get(end, {})
+    label = _format_period_label(end, form_type, rev_entry)
+    snap = {"period": label, "end": end, "form": form_type}
+    snap["accn"] = rev_entry.get("accn")
 
     for k, data_map in extracted.items():
         if form_type == "10-Q" and k in YTD_FLOW_KEYS:
@@ -282,8 +308,8 @@ def _build_snapshot(extracted: dict, end: str, form_type: str) -> dict:
 
 def get_all_periods(facts: dict) -> dict[str, dict]:
     """
-    Return a dict mapping Date&Type label (e.g. '2026-01:FY', '2026-10:Q')
-    to its full financial snapshot, sorted newest first.
+    Return a dict mapping clear Date&Type label (e.g. 'FY2026 (2026-01)',
+    'FY2027 Q3 (2026-10)') to its full financial snapshot, sorted newest first.
     """
     us_gaap = facts.get("facts", {}).get("us-gaap", {})
     ext_k = {k: _extract_entries(us_gaap, tags, "10-K", allow_ytd=False) for k, tags in TAG_MAP.items()}
@@ -411,24 +437,27 @@ if mode == "Single Company (Select up to 5 Periods)":
         all_periods = get_all_periods(facts)
 
     labels = list(all_periods.keys())
-    fy_labels = [l for l in labels if l.endswith(":FY")]
-    q_labels = [l for l in labels if l.endswith(":Q")]
+    fy_labels = [l for l in labels if all_periods[l]["form"] == "10-K"]
+    q_labels = [l for l in labels if all_periods[l]["form"] == "10-Q"]
 
+    options_with_none = ["None"] + labels
     defaults = list(reversed(fy_labels[:3])) + list(reversed(q_labels[:2]))
     defaults = (defaults + [l for l in labels if l not in defaults])[:5]
 
-    st.markdown("**Date & Type** — Choose any 10-K (`FY`) or 10-Q (`Q`) filing for each column:")
+    st.markdown("**Date & Type** — Choose any 10-K (`FY`) or 10-Q (`Q`) filing, or select `None` to hide a column:")
     sel_cols = st.columns(5)
     for i in range(5):
         with sel_cols[i]:
-            default_idx = labels.index(defaults[i]) if i < len(defaults) else 0
+            default_label = defaults[i] if i < len(defaults) else "None"
+            default_idx = options_with_none.index(default_label) if default_label in options_with_none else 0
             chosen = st.selectbox(
                 f"Col {i + 1}",
-                options=labels,
+                options=options_with_none,
                 index=default_idx,
                 key=f"single_col_{ticker}_{i}",
             )
-            cols.append((ticker, cik, all_periods[chosen]))
+            if chosen != "None":
+                cols.append((ticker, cik, all_periods[chosen]))
 
     review_target = (ticker, cik, comp_name, [all_periods[l] for l in fy_labels[:3]])
 
@@ -450,21 +479,24 @@ else:
                 facts = get_company_facts(cik)
                 all_periods = get_all_periods(facts)
             labels = list(all_periods.keys())
-            fy_labels = [l for l in labels if l.endswith(":FY")]
-            default_idx = labels.index(fy_labels[0]) if fy_labels else 0
+            fy_labels = [l for l in labels if all_periods[l]["form"] == "10-K"]
+            options_with_none = ["None"] + labels
+            default_label = fy_labels[0] if fy_labels else (labels[0] if labels else "None")
+            default_idx = options_with_none.index(default_label)
             with sel_cols[i]:
                 chosen = st.selectbox(
                     f"{t} (Date & Type)",
-                    options=labels,
+                    options=options_with_none,
                     index=default_idx,
                     key=f"peer_col_{t}_{i}",
                 )
-            cols.append((t, cik, all_periods[chosen]))
+            if chosen != "None":
+                cols.append((t, cik, all_periods[chosen]))
             if review_target is None and fy_labels:
                 review_target = (t, cik, comp_name, [all_periods[l] for l in fy_labels[:3]])
 
 if not cols:
-    st.info("No financial statements found for the selected ticker(s).")
+    st.info("Select at least one period (non-'None') to display financial statements.")
     st.stop()
 
 tab1, tab2 = st.tabs(["Side-by-Side Statements", "Review Points (3Y)"])
